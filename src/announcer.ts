@@ -244,7 +244,7 @@ export class ShellAnnouncer implements Announcer {
       const result = await this.exec(atvremote, ['--scan-timeout', '5', '--id', homepodId, 'playing']);
       return parsePlayback(`${result.stdout}\n${result.stderr}`);
     } catch {
-      return { playing: false, volume: null };
+      return { playing: false, volume: null, positionSeconds: null, capturedAt: Date.now() };
     }
   }
 
@@ -265,8 +265,24 @@ export class ShellAnnouncer implements Announcer {
     if (!prior.playing) {
       return;
     }
-    this.log('Resuming music that was playing before the announcement');
-    await delay(500);
+    const elapsedSeconds = Math.max(0, Math.round((Date.now() - prior.capturedAt) / 1000));
+    const resumeAt = prior.positionSeconds == null ? null : prior.positionSeconds + elapsedSeconds;
+    const label = [prior.title, prior.artist].filter(Boolean).join(' — ') || 'the same song';
+    this.log(`Resuming ${label}${resumeAt == null ? '' : ` at ${resumeAt}s`}`);
+
+    if (prior.storeId) {
+      await this.execRetry(atvremote, [
+        '--scan-timeout',
+        '5',
+        '--id',
+        homepodId,
+        `launch_app=https://music.apple.com/song/${prior.storeId}`,
+      ]).catch((error: unknown) => {
+        this.log(`Could not open the same song: ${errorMessage(error)}`);
+      });
+      await delay(1200);
+    }
+
     await this.execRetry(atvremote, [
       '--scan-timeout',
       '5',
@@ -276,6 +292,34 @@ export class ShellAnnouncer implements Announcer {
     ]).catch((error: unknown) => {
       this.log(`Could not resume playback: ${errorMessage(error)}`);
     });
+    await delay(800);
+
+    if (prior.title) {
+      const now = await this.readPlayback(atvremote, homepodId);
+      if (now.title && !sameText(now.title, prior.title)) {
+        this.log(`HomePod started "${now.title}" instead of "${prior.title}", going back one track`);
+        await this.execRetry(atvremote, [
+          '--scan-timeout',
+          '5',
+          '--id',
+          homepodId,
+          'previous',
+        ]).catch(() => undefined);
+        await delay(800);
+      }
+    }
+
+    if (resumeAt != null) {
+      await this.execRetry(atvremote, [
+        '--scan-timeout',
+        '5',
+        '--id',
+        homepodId,
+        `set_position=${resumeAt}`,
+      ]).catch((error: unknown) => {
+        this.log(`Could not seek to ${resumeAt}s: ${errorMessage(error)}`);
+      });
+    }
   }
 
   private async execRetry(command: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
@@ -361,17 +405,40 @@ export class ShellAnnouncer implements Announcer {
 interface PriorPlayback {
   playing: boolean;
   volume: number | null;
+  title?: string;
+  artist?: string;
+  positionSeconds: number | null;
+  storeId?: string;
+  capturedAt: number;
 }
 
 function parsePlayback(text: string): PriorPlayback {
-  const playing = /device state:\s*playing/i.test(text);
+  const playing = /device state:\s*(playing|loading|seeking)/i.test(text);
   const percent = /volume:[^\n]*\((\d+(?:\.\d+)?)\s*%\)/i.exec(text);
   const plain = /volume:\s*(\d+(?:\.\d+)?)/i.exec(text);
   const raw = percent ? Number(percent[1]) : plain ? Number(plain[1]) : null;
+  const position = playbackField(text, 'Position');
+  const positionMatch = position ? /^(\d+)/.exec(position) : null;
+  const storeId = playbackField(text, 'iTunes Store Identifier');
   return {
     playing,
     volume: raw == null || !Number.isFinite(raw) ? null : clampVolume(raw),
+    title: playbackField(text, 'Title'),
+    artist: playbackField(text, 'Artist'),
+    positionSeconds: positionMatch ? Number(positionMatch[1]) : null,
+    storeId: storeId && /^\d+$/.test(storeId) ? storeId : undefined,
+    capturedAt: Date.now(),
   };
+}
+
+function playbackField(text: string, name: string): string | undefined {
+  const match = new RegExp(`^\\s*${name}:\\s*(.+)$`, 'im').exec(text);
+  const value = match?.[1].trim();
+  return value || undefined;
+}
+
+function sameText(left: string, right: string): boolean {
+  return left.trim().toLocaleLowerCase() === right.trim().toLocaleLowerCase();
 }
 
 function normalizeDeviceId(id: string): string {

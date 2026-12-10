@@ -92,7 +92,17 @@ test('ShellAnnouncer retries a rate-limited voice and resumes music', async () =
     exec: async (command, args) => {
       commands.push({ command, args: [...args] });
       if (args.includes('playing')) {
-        return { stdout: 'Device state: Playing\nVolume: 10.0 (25%)\n', stderr: '' };
+        return {
+          stdout: [
+            'Device state: Playing',
+            'Title: Same Song',
+            'Artist: The Band',
+            'Position: 40/180s (22.0%)',
+            'iTunes Store Identifier: 12345',
+            'Volume: 10.0 (25%)',
+          ].join('\n'),
+          stderr: '',
+        };
       }
       if (args.some((arg) => String(arg).startsWith('stream_file=')) && commands.filter((entry) => entry.args.some((arg) => String(arg).startsWith('stream_file='))).length === 1) {
         throw new Error('atvremote exited 1: Could not find any Apple TV on current network');
@@ -105,7 +115,12 @@ test('ShellAnnouncer retries a rate-limited voice and resumes music', async () =
   assert.equal(attempts, 2);
   const streamed = commands.filter((entry) => entry.args.some((arg) => String(arg).startsWith('stream_file=')));
   assert.equal(streamed.length, 2);
+  assert.ok(commands.some((entry) => entry.args.includes('launch_app=https://music.apple.com/song/12345')));
   assert.ok(commands.some((entry) => entry.args.includes('play')));
+  const seek = commands.find((entry) => entry.args.some((arg) => String(arg).startsWith('set_position=')));
+  assert.ok(seek);
+  const position = Number(String(seek.args.find((arg) => String(arg).startsWith('set_position='))).slice('set_position='.length));
+  assert.ok(position >= 40);
   assert.ok(commands.some((entry) => entry.args.includes('--id') && entry.args.includes('AA:BB:CC:DD:EE:FF')));
 });
 

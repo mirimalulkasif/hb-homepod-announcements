@@ -1,7 +1,7 @@
 {
   "name": "homebridge-homepod-announcements",
   "displayName": "HomePod Announcements",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Momentary HomeKit switches that speak configured phrases on a HomePod. Bundles Edge TTS; sets up pyatv on install.",
   "license": "Apache-2.0",
   "author": "mirimalulkasif",
