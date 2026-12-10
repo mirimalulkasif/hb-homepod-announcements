@@ -82,7 +82,13 @@ export class HomePodAnnouncePlatform implements DynamicPlatformPlugin {
       const accessory = existing || new this.api.platformAccessory(announcement.name, uuid);
       accessory.context.announcement = announcement;
 
-      const handler = new AnnounceAccessory(this, accessory, announcement, this.announcer);
+      const handler = new AnnounceAccessory(
+        this,
+        accessory,
+        announcement,
+        this.announcer,
+        announcement.autoOff ?? this.config.autoOff !== false,
+      );
       this.handlers.push(handler);
 
       if (existing) {
@@ -138,6 +144,7 @@ export class HomePodAnnouncePlatform implements DynamicPlatformPlugin {
         volume: item.volume != null ? numberOr(item.volume, DEFAULT_VOLUME) : undefined,
         voice: stringOrUndefined(item.voice),
         style: stringOrUndefined(item.style),
+        autoOff: typeof item.autoOff === 'boolean' ? item.autoOff : undefined,
       });
     }
     return result;

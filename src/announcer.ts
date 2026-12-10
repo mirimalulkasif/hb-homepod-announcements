@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,6 +98,9 @@ export class ShellAnnouncer implements Announcer {
   private readonly mediaPath: string;
   private readonly pluginRoot: string;
   private readonly synthesizeToFile?: ShellAnnouncerOptions['synthesizeToFile'];
+  private readonly cacheDir: string;
+  private ttsChain: Promise<void> = Promise.resolve();
+  private readonly playbackQueues = new Map<string, Promise<void>>();
 
   constructor(options: ShellAnnouncerOptions = {}) {
     this.log = options.log || (() => undefined);
@@ -113,6 +117,7 @@ export class ShellAnnouncer implements Announcer {
     this.mediaPath = options.mediaPath || '/var/www/tones';
     this.pluginRoot = options.pluginRoot || join(__dirname, '..');
     this.synthesizeToFile = options.synthesizeToFile;
+    this.cacheDir = join(tmpdir(), 'hb-announce-cache');
   }
 
   async speak(options: AnnounceOptions): Promise<void> {
@@ -121,9 +126,10 @@ export class ShellAnnouncer implements Announcer {
       throw new Error('Announcement text is empty');
     }
 
-    const audioPath = await this.synthesize(text, options);
+    const audioPath = await this.enqueueTts(() => this.synthesize(text, options));
+    const homepodId = normalizeDeviceId(options.homepodId || this.defaultHomepodId || '');
     try {
-      await this.play(audioPath, options);
+      await this.enqueuePlayback(homepodId || 'default', () => this.play(audioPath, options));
     } finally {
       await fs.unlink(audioPath).catch(() => undefined);
     }
@@ -137,30 +143,64 @@ export class ShellAnnouncer implements Announcer {
     );
     const language = options.language || this.defaultLanguage || resolved.language;
 
+    const cacheFile = this.synthesizeToFile
+      ? undefined
+      : this.cacheFile(text, resolved.voice, language, resolved.rate, resolved.pitch);
+    if (cacheFile) {
+      try {
+        await fs.access(cacheFile);
+        await fs.copyFile(cacheFile, mp3);
+        this.log('TTS cache hit');
+        return mp3;
+      } catch {
+        // First time this phrase is spoken.
+      }
+    }
+
+    await retry(() => this.writeSpeech(text, mp3, resolved.voice, language, resolved.rate, resolved.pitch), {
+      attempts: 4,
+      isRetryable: isEdgeRateLimit,
+      onRetry: (attempt, error) => {
+        this.log(`TTS rate limited, retrying (${attempt}): ${errorMessage(error)}`);
+      },
+    });
+    if (cacheFile) {
+      await fs.mkdir(this.cacheDir, { recursive: true }).catch(() => undefined);
+      await fs.copyFile(mp3, cacheFile).catch(() => undefined);
+    }
+    return mp3;
+  }
+
+  private async writeSpeech(
+    text: string,
+    mp3: string,
+    voice: string,
+    language: string,
+    rate: string,
+    pitch: string,
+  ): Promise<void> {
     if (this.synthesizeToFile) {
-      await this.synthesizeToFile(text, mp3, resolved.voice, language, resolved.rate, resolved.pitch);
-      return mp3;
+      await this.synthesizeToFile(text, mp3, voice, language, rate, pitch);
+      return;
     }
 
     this.log(
-      `TTS (bundled Edge) voice=${resolved.voice} style=${resolved.style}`
-        + ` rate=${resolved.rate} pitch=${resolved.pitch} lang=${language}`,
+      `TTS (bundled Edge) voice=${voice} rate=${rate} pitch=${pitch} lang=${language}`,
     );
     const tts = new EdgeTTS({
-      voice: resolved.voice,
+      voice,
       lang: language,
       outputFormat: 'audio-24khz-96kbitrate-mono-mp3',
-      rate: resolved.rate,
-      pitch: resolved.pitch,
+      rate,
+      pitch,
       timeout: 20_000,
     });
     await tts.ttsPromise(text, mp3);
-    return mp3;
   }
 
   private async play(audioPath: string, options: AnnounceOptions): Promise<void> {
     const mode = await this.resolvePlayback();
-    const homepodId = options.homepodId || this.defaultHomepodId;
+    const homepodId = normalizeDeviceId(options.homepodId || this.defaultHomepodId || '');
     const volume = clampVolume(options.volume ?? this.defaultVolume);
 
     if (mode === 'homepod-radio') {
@@ -180,13 +220,93 @@ export class ShellAnnouncer implements Announcer {
       );
     }
 
+    const prior = await this.readPlayback(atvremote, homepodId);
     this.log(`Play pyatv (${atvremote}) id=${homepodId} volume=${volume}`);
-    await this.exec(atvremote, [
+    await this.execRetry(atvremote, [
+      '--scan-timeout',
+      '8',
       '--id',
       homepodId,
       'set_volume=' + String(volume),
     ]).catch(() => undefined);
-    await this.exec(atvremote, ['--id', homepodId, `stream_file=${audioPath}`]);
+    await this.execRetry(atvremote, [
+      '--scan-timeout',
+      '8',
+      '--id',
+      homepodId,
+      `stream_file=${audioPath}`,
+    ]);
+    await this.restorePlayback(atvremote, homepodId, prior);
+  }
+
+  private async readPlayback(atvremote: string, homepodId: string): Promise<PriorPlayback> {
+    try {
+      const result = await this.exec(atvremote, ['--scan-timeout', '5', '--id', homepodId, 'playing']);
+      return parsePlayback(`${result.stdout}\n${result.stderr}`);
+    } catch {
+      return { playing: false, volume: null };
+    }
+  }
+
+  private async restorePlayback(
+    atvremote: string,
+    homepodId: string,
+    prior: PriorPlayback,
+  ): Promise<void> {
+    if (prior.volume != null) {
+      await this.execRetry(atvremote, [
+        '--scan-timeout',
+        '5',
+        '--id',
+        homepodId,
+        'set_volume=' + String(prior.volume),
+      ]).catch(() => undefined);
+    }
+    if (!prior.playing) {
+      return;
+    }
+    this.log('Resuming music that was playing before the announcement');
+    await delay(500);
+    await this.execRetry(atvremote, [
+      '--scan-timeout',
+      '5',
+      '--id',
+      homepodId,
+      'play',
+    ]).catch((error: unknown) => {
+      this.log(`Could not resume playback: ${errorMessage(error)}`);
+    });
+  }
+
+  private async execRetry(command: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+    return retry(() => this.exec(command, args), {
+      attempts: 3,
+      delayMs: 1500,
+      isRetryable: (error) => /could not find any apple tv/i.test(errorMessage(error)),
+      onRetry: (attempt) => {
+        this.log(`HomePod not found on the network, retrying (${attempt})`);
+      },
+    });
+  }
+
+  private cacheFile(text: string, voice: string, language: string, rate: string, pitch: string): string {
+    const hash = createHash('sha256')
+      .update(JSON.stringify({ text, voice, language, rate, pitch }))
+      .digest('hex');
+    return join(this.cacheDir, `${hash}.mp3`);
+  }
+
+  private enqueueTts<T>(job: () => Promise<T>): Promise<T> {
+    const run = this.ttsChain.then(job, job);
+    this.ttsChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private enqueuePlayback(id: string, job: () => Promise<void>): Promise<void> {
+    const previous = this.playbackQueues.get(id) ?? Promise.resolve();
+    const next = previous.then(job, job);
+    this.playbackQueues.set(id, next.then(() => undefined, () => undefined));
+    return next;
   }
 
   private async playViaRadio(audioPath: string, volume: number): Promise<void> {
@@ -236,6 +356,69 @@ export class ShellAnnouncer implements Announcer {
     }
     return this.which('atvremote');
   }
+}
+
+interface PriorPlayback {
+  playing: boolean;
+  volume: number | null;
+}
+
+function parsePlayback(text: string): PriorPlayback {
+  const playing = /device state:\s*playing/i.test(text);
+  const percent = /volume:[^\n]*\((\d+(?:\.\d+)?)\s*%\)/i.exec(text);
+  const plain = /volume:\s*(\d+(?:\.\d+)?)/i.exec(text);
+  const raw = percent ? Number(percent[1]) : plain ? Number(plain[1]) : null;
+  return {
+    playing,
+    volume: raw == null || !Number.isFinite(raw) ? null : clampVolume(raw),
+  };
+}
+
+function normalizeDeviceId(id: string): string {
+  const trimmed = id.trim();
+  if (/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  return trimmed;
+}
+
+function isEdgeRateLimit(error: unknown): boolean {
+  return /\b429\b|too many requests|rate limit/i.test(errorMessage(error));
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function retry<T>(
+  job: () => Promise<T>,
+  options: {
+    attempts: number;
+    delayMs?: number;
+    isRetryable: (error: unknown) => boolean;
+    onRetry?: (attempt: number, error: unknown) => void;
+  },
+): Promise<T> {
+  let last: unknown;
+  for (let attempt = 1; attempt <= options.attempts; attempt += 1) {
+    try {
+      return await job();
+    } catch (error) {
+      last = error;
+      if (attempt === options.attempts || !options.isRetryable(error)) {
+        throw error;
+      }
+      options.onRetry?.(attempt, error);
+      await delay((options.delayMs ?? 700) * attempt);
+    }
+  }
+  throw last;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 /** Test double that records speak() calls. */
