@@ -10,6 +10,8 @@ export interface AnnouncementConfig {
   volume?: number;
   voice?: string;
   style?: string;
+  /** When true, the switch turns off after the announcement finishes. */
+  autoOff?: boolean;
 }
 
 /**
@@ -26,6 +28,7 @@ export class AnnounceAccessory {
     private readonly accessory: PlatformAccessory,
     private readonly announcement: AnnouncementConfig,
     private readonly announcer: Announcer,
+    private readonly autoOff: boolean,
   ) {
     const { Characteristic, Service } = this.platform;
 
@@ -74,7 +77,9 @@ export class AnnounceAccessory {
       this.platform.log.error(`[${this.announcement.name}] ${message}`);
     } finally {
       this.busy = false;
-      this.turnOff();
+      if (this.autoOff) {
+        this.turnOff();
+      }
     }
   }
 

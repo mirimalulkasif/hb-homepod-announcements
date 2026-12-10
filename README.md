@@ -2,7 +2,9 @@
 
 Momentary **HomeKit switches** that speak configured phrases on a **HomePod**.
 
-Tap a switch → the plugin synthesizes speech → streams it to the HomePod → the switch turns off.
+Tap a switch → the plugin synthesizes speech → streams it to the HomePod. By default the switch then turns off. Turn off **Turn the switch off when the announcement finishes** to leave it on.
+
+If the HomePod was already playing music, the plugin starts that same song again and jumps to where the other speakers are now, then restores the previous volume. Repeated phrases are cached, and a busy speech service or a missed HomePod scan is retried. Music that started from an iPhone cannot be rejoined.
 
 ## Install / update
 

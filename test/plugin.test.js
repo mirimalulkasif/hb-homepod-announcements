@@ -41,6 +41,89 @@ test('momentary switch speaks text then turns off', async () => {
   assert.equal(on.value, false);
 });
 
+test('a switch can stay on when auto-off is disabled', async () => {
+  const accessories = [];
+  let launch = () => {};
+  const api = {
+    hap,
+    platformAccessory: PlatformAccessory,
+    registerPlatformAccessories(_pluginName, _platformName, list) {
+      accessories.push(...list);
+    },
+    unregisterPlatformAccessories() {},
+    on(event, callback) {
+      if (event === 'didFinishLaunching') {
+        launch = callback;
+      }
+    },
+  };
+  const { fake } = createTestPlatform(
+    { info() {}, warn() {}, error() {}, debug() {} },
+    {
+      name: 'HomePod Announcements',
+      autoOff: false,
+      announcements: [{ name: 'Dinner ready', text: 'Dinner is ready' }],
+    },
+    api,
+  );
+  launch();
+  await new Promise((resolve) => setImmediate(resolve));
+  const on = accessories[0].getService(hap.Service.Switch).getCharacteristic(hap.Characteristic.On);
+  await setCharacteristic(on, true);
+  assert.equal(fake.calls.length, 1);
+  assert.equal(on.value, true);
+});
+
+test('ShellAnnouncer retries a rate-limited voice and resumes music', async () => {
+  const commands = [];
+  let attempts = 0;
+  const announcer = new ShellAnnouncer({
+    playback: 'pyatv',
+    homepodId: 'aa:bb:cc:dd:ee:ff',
+    volume: 60,
+    which: async () => '/usr/bin/atvremote',
+    synthesizeToFile: async (_text, outPath) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('Unexpected server response: 429');
+      }
+      fs.writeFileSync(outPath, 'fake-audio');
+    },
+    exec: async (command, args) => {
+      commands.push({ command, args: [...args] });
+      if (args.includes('playing')) {
+        return {
+          stdout: [
+            'Device state: Playing',
+            'Title: Same Song',
+            'Artist: The Band',
+            'Position: 40/180s (22.0%)',
+            'iTunes Store Identifier: 12345',
+            'Volume: 10.0 (25%)',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (args.some((arg) => String(arg).startsWith('stream_file=')) && commands.filter((entry) => entry.args.some((arg) => String(arg).startsWith('stream_file='))).length === 1) {
+        throw new Error('atvremote exited 1: Could not find any Apple TV on current network');
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  await announcer.speak({ text: 'שלום' });
+  assert.equal(attempts, 2);
+  const streamed = commands.filter((entry) => entry.args.some((arg) => String(arg).startsWith('stream_file=')));
+  assert.equal(streamed.length, 2);
+  assert.ok(commands.some((entry) => entry.args.includes('launch_app=https://music.apple.com/song/12345')));
+  assert.ok(commands.some((entry) => entry.args.includes('play')));
+  const seek = commands.find((entry) => entry.args.some((arg) => String(arg).startsWith('set_position=')));
+  assert.ok(seek);
+  const position = Number(String(seek.args.find((arg) => String(arg).startsWith('set_position='))).slice('set_position='.length));
+  assert.ok(position >= 40);
+  assert.ok(commands.some((entry) => entry.args.includes('--id') && entry.args.includes('AA:BB:CC:DD:EE:FF')));
+});
+
 test('ShellAnnouncer uses bundled TTS then vendor/path atvremote', async () => {
   const commands = [];
   const synth = [];
@@ -108,6 +191,12 @@ test('HTTP /announce speaks arbitrary text', async () => {
     server.stop();
   }
 });
+
+function setCharacteristic(characteristic, value) {
+  return new Promise((resolve, reject) => {
+    characteristic.setValue(value, (error) => (error ? reject(error) : resolve()));
+  });
+}
 
 function createHarness() {
   const accessories = [];

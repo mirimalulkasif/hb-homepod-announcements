@@ -18,6 +18,12 @@
         "description": "From `atvremote scan` (MAC / identifier). Required for pyatv playback unless every announcement sets its own id.",
         "required": true
       },
+      "autoOff": {
+        "title": "Turn the switch off when the announcement finishes",
+        "type": "boolean",
+        "default": true,
+        "description": "On: tapping the switch plays the announcement and the switch turns off by itself. Off: the switch stays on until you turn it off."
+      },
       "volume": {
         "title": "Default volume (0–100)",
         "type": "integer",
@@ -142,6 +148,11 @@
                 { "title": "Tony (English · male)", "enum": ["tony"] }
               ],
               "description": "Omit to use the platform default voice."
+            },
+            "autoOff": {
+              "title": "Turn this switch off when finished",
+              "type": "boolean",
+              "description": "Leave unset to use the platform setting above."
             },
             "style": {
               "title": "Speaking style (optional override)",
